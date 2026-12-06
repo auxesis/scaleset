@@ -146,6 +146,56 @@ async fn refreshes_expired_queue_token_once() {
 }
 
 #[tokio::test]
+async fn refresh_reads_null_scale_set_fields_as_empty() {
+    // The service may send `null` for the scale set's numbers and text when
+    // it refreshes a session. Go reads them as zero values.
+    let fake = Fake::start().await;
+    let session = session(&fake).await;
+
+    Mock::given(method("GET"))
+        .and(path("/queue/msgs"))
+        .and(header("authorization", "Bearer old"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&fake.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/queue/msgs"))
+        .and(header("authorization", "Bearer new"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&fake.server)
+        .await;
+    let mut refreshed = session_json(&fake.server.uri(), "new");
+    refreshed["runnerScaleSet"] = json!({
+        "id": null,
+        "name": null,
+        "runnerGroupId": null,
+        "runnerGroupName": null,
+        "labels": null,
+        "RunnerSetting": null,
+        "createdOn": null,
+        "runnerJitConfigUrl": null,
+        "statistics": null
+    });
+    Mock::given(method("PATCH"))
+        .and(path(format!(
+            "/tenant/_apis/runtime/runnerscalesets/5/sessions/{SESSION_ID}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(refreshed))
+        .expect(1)
+        .mount(&fake.server)
+        .await;
+
+    assert!(session.get_message(None, 1).await.unwrap().is_none());
+    let info = session.info();
+    assert_eq!(info.message_queue_access_token.expose_secret(), "new");
+    let scale_set = info.runner_scale_set.expect("scale set is kept");
+    assert_eq!(scale_set.id, ScaleSetId(0));
+    assert_eq!(scale_set.runner_group_id.get(), 0);
+    assert!(scale_set.name.is_empty());
+    assert!(scale_set.labels.is_empty());
+}
+
+#[tokio::test]
 async fn acquires_jobs_with_queue_token() {
     let fake = Fake::start().await;
     let session = session(&fake).await;

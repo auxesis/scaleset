@@ -159,13 +159,16 @@ impl From<String> for Label {
 #[non_exhaustive]
 pub struct RunnerGroup {
     /// Runner group ID.
+    #[serde(deserialize_with = "null_as_default")]
     pub id: RunnerGroupId,
     /// Runner group name.
+    #[serde(deserialize_with = "null_as_default")]
     pub name: String,
     /// Number of runners in the group.
+    #[serde(deserialize_with = "null_as_default")]
     pub size: i64,
     /// Whether this is the default group.
-    #[serde(rename = "isDefaultGroup")]
+    #[serde(rename = "isDefaultGroup", deserialize_with = "null_as_default")]
     pub is_default: bool,
 }
 
@@ -218,17 +221,22 @@ pub struct ScaleSetStatistics {
 #[non_exhaustive]
 pub struct RunnerScaleSet {
     /// Scale set ID.
+    #[serde(deserialize_with = "null_as_default")]
     pub id: ScaleSetId,
     /// Scale set name.
+    #[serde(deserialize_with = "null_as_default")]
     pub name: String,
     /// ID of the runner group the scale set belongs to.
+    #[serde(deserialize_with = "null_as_default")]
     pub runner_group_id: RunnerGroupId,
     /// Name of the runner group the scale set belongs to.
+    #[serde(deserialize_with = "null_as_default")]
     pub runner_group_name: String,
     /// Labels workflows can target.
+    #[serde(deserialize_with = "null_as_default")]
     pub labels: Vec<Label>,
     /// Runner settings.
-    #[serde(rename = "RunnerSetting")]
+    #[serde(rename = "RunnerSetting", deserialize_with = "null_as_default")]
     pub runner_setting: RunnerSetting,
     /// When the scale set was created.
     #[serde(deserialize_with = "optional_time")]
@@ -439,12 +447,15 @@ pub struct JitRunnerConfig {
 #[non_exhaustive]
 pub struct SessionInfo {
     /// Session ID.
+    #[serde(deserialize_with = "null_as_default")]
     pub session_id: SessionId,
     /// Owner name given when the session was created.
+    #[serde(deserialize_with = "null_as_default")]
     pub owner_name: String,
     /// The scale set the session belongs to.
     pub runner_scale_set: Option<RunnerScaleSet>,
     /// URL of the message queue.
+    #[serde(deserialize_with = "null_as_default")]
     pub message_queue_url: String,
     /// Token for the message queue.
     pub message_queue_access_token: SecretString,
@@ -917,6 +928,15 @@ mod tests {
         let session: SessionInfo = serde_json::from_str(r#"{"sessionId": "not-a-uuid"}"#).unwrap();
         assert_eq!(session.session_id.as_str(), "not-a-uuid");
         assert_eq!(session.session_id.to_string(), "not-a-uuid");
+    }
+
+    #[test]
+    fn runner_group_reads_null_fields_as_default() {
+        let group: RunnerGroup = serde_json::from_str(
+            r#"{"id": null, "name": null, "size": null, "isDefaultGroup": null}"#,
+        )
+        .unwrap();
+        assert_eq!(group, RunnerGroup::default());
     }
 
     #[test]
