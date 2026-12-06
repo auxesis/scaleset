@@ -196,6 +196,38 @@ async fn refresh_reads_null_scale_set_fields_as_empty() {
 }
 
 #[tokio::test]
+async fn decode_error_names_the_failing_field() {
+    let fake = Fake::start().await;
+    let session = session(&fake).await;
+
+    Mock::given(method("GET"))
+        .and(path("/queue/msgs"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&fake.server)
+        .await;
+    let mut refreshed = session_json(&fake.server.uri(), "queue-token-must-stay-secret");
+    refreshed["runnerScaleSet"] = json!({"id": 5, "labels": [{"name": 7}]});
+    Mock::given(method("PATCH"))
+        .and(path(format!(
+            "/tenant/_apis/runtime/runnerscalesets/5/sessions/{SESSION_ID}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(refreshed))
+        .expect(1)
+        .mount(&fake.server)
+        .await;
+
+    let err = session.get_message(None, 1).await.unwrap_err();
+    assert!(matches!(err, scaleset::Error::Decode { .. }), "{err:?}");
+    let text = err.to_string();
+    assert!(
+        text.contains("runnerScaleSet.labels[0].name: invalid type: integer `7`"),
+        "{text}"
+    );
+    assert!(!text.contains("queue-token-must-stay-secret"), "{text}");
+    assert!(!format!("{err:?}").contains("queue-token-must-stay-secret"));
+}
+
+#[tokio::test]
 async fn acquires_jobs_with_queue_token() {
     let fake = Fake::start().await;
     let session = session(&fake).await;

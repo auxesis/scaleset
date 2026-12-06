@@ -187,6 +187,10 @@ with `errors.Is`. Here, `ApiError` carries the status, the Actions exception
 (`is_not_found()`, `is_runner_exists()`, `rate_limit()`, `status()`, …)
 cover the common checks without nested matching.
 
+`Error::Decode` names the JSON path of the field that failed, such as
+`runnerScaleSet.labels[0].name`, so a log line shows what the service sent
+without logging the body, which can hold the queue token.
+
 `RateLimitError` keeps Go's fields with Rust types:
 `kind: RateLimitKind`, `status`, `retry_after: Option<Duration>` (Go uses
 `0` for "none"), `reset: Option<SystemTime>`, and `retries`.
@@ -394,6 +398,7 @@ Same JSON user agent as Go (`system`, `version`, `commit_sha`,
 | `reqwest` | HTTP; `rustls` (default) or `native-tls` feature |
 | `tokio` | timers, sync primitives, `select!` |
 | `serde`, `serde_json` | wire format |
+| `serde_path_to_error` | names the failing field in `Error::Decode` |
 | `aws-lc-rs` | RS256 signing for GitHub App keys |
 | `base64` | JWT encoding, PEM decoding |
 | `jiff` | timestamps |
