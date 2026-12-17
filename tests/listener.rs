@@ -1,14 +1,15 @@
 //! Listener and subscription behavior, against the emulator.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use scaleset::listener::{Event, JobTracker, Listener, MaxRunners, Scaler, Subscription};
 use scaleset::testing::{Emulator, Endpoint, Fault, JobState};
 use scaleset::{
-    BoxError, Client, JitRunnerSetting, RunnerScaleSetSpec, ScaleSetId, ScaleSetMessage,
-    ScaleSetStatistics,
+    BoxError, Client, JitRunnerSetting, JobRequestId, RunnerScaleSetSpec, ScaleSetId,
+    ScaleSetMessage, ScaleSetStatistics,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -163,6 +164,123 @@ async fn acquires_available_jobs_itself() {
     emu.wait_until(WAIT, |s| s.jobs_in(id, JobState::Assigned).count() == 1)
         .await;
     running.stop().await;
+}
+
+/// How an acquire call ended: the IDs it returned, or the text of its error.
+type Outcome = Result<Vec<JobRequestId>, String>;
+
+/// Records what each acquire call asked for, and how it ended.
+#[derive(Default)]
+struct Acquisitions {
+    calls: Vec<(Vec<JobRequestId>, Outcome)>,
+}
+
+impl Scaler for Acquisitions {
+    type Error = BoxError;
+
+    async fn scale(&mut self, _: Event<'_>) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn acquired(
+        &mut self,
+        message: &ScaleSetMessage,
+        statistics: &ScaleSetStatistics,
+        requested: &[JobRequestId],
+        outcome: Result<&[JobRequestId], &scaleset::Error>,
+    ) {
+        // The message is the one that offered the jobs, with its statistics.
+        let offered: Vec<_> = message
+            .jobs_available()
+            .map(|j| j.job.runner_request_id)
+            .collect();
+        assert_eq!(offered, requested);
+        assert_eq!(message.statistics.as_ref(), Some(statistics));
+        let outcome = outcome.map(<[_]>::to_vec).map_err(ToString::to_string);
+        self.calls.push((requested.to_vec(), outcome));
+    }
+}
+
+/// Queues one job that is canceled before the listener starts, and one that
+/// stays. Both are offered, and only the second can be acquired.
+fn one_canceled_and_one_kept(emu: &Emulator, id: ScaleSetId) -> (JobRequestId, JobRequestId) {
+    let canceled = emu.queue_job(id, ["linux"]);
+    emu.complete_job(canceled, None);
+    let kept = emu.queue_job(id, ["linux"]);
+    (canceled, kept)
+}
+
+#[tokio::test]
+async fn tells_the_scaler_what_each_acquire_call_returned() {
+    let emu = emulator().await;
+    let (client, id) = setup(&emu).await;
+    let (canceled, kept) = one_canceled_and_one_kept(&emu, id);
+
+    let running = Running::spawn(listener(&client, id), Acquisitions::default());
+    emu.wait_until(WAIT, |s| {
+        s.queues_drained() && s.jobs_in(id, JobState::Assigned).count() == 1
+    })
+    .await;
+    let scaler = running.stop().await;
+
+    // One call: the later messages offer no job, so nothing is asked for.
+    assert_eq!(scaler.calls, [(vec![canceled, kept], Ok(vec![kept]))]);
+}
+
+#[tokio::test]
+async fn tells_the_scaler_when_an_acquire_call_fails() {
+    let emu = emulator().await;
+    let (client, id) = setup(&emu).await;
+    // Beyond the client's own retries: one acquisition fails outright.
+    emu.inject(Fault::status(Endpoint::AcquireJobs, 400).times(1));
+    let job = emu.queue_job(id, ["linux"]);
+
+    let running = Running::spawn(listener(&client, id), Acquisitions::default());
+    emu.wait_until(WAIT, |s| {
+        s.queues_drained() && s.jobs_in(id, JobState::Assigned).count() == 1
+    })
+    .await;
+    let scaler = running.stop().await;
+
+    // The message is delivered again, and the second call acquires the job.
+    let [(first, failed), (second, acquired)] = &scaler.calls[..] else {
+        panic!("expected two calls, got {:?}", scaler.calls);
+    };
+    assert_eq!((first, second), (&vec![job], &vec![job]));
+    let error = failed.as_ref().expect_err("the first call fails");
+    assert!(error.contains("acquirejobs"), "{error}");
+    assert_eq!(acquired, &Ok(vec![job]));
+}
+
+/// Runs a listener with a scaler passed by value, as generic code does.
+async fn run_with<S: Scaler>(
+    listener: &Listener,
+    mut scaler: S,
+    shutdown: impl Future<Output = ()>,
+) {
+    listener
+        .run(&mut scaler, shutdown)
+        .await
+        .expect("listener exits cleanly");
+}
+
+#[tokio::test]
+async fn tells_a_borrowed_scaler_what_each_acquire_call_returned() {
+    let emu = emulator().await;
+    let (client, id) = setup(&emu).await;
+    let (canceled, kept) = one_canceled_and_one_kept(&emu, id);
+
+    let mut scaler = Acquisitions::default();
+    let assigned = emu.wait_until(WAIT, |s| {
+        s.queues_drained() && s.jobs_in(id, JobState::Assigned).count() == 1
+    });
+    // The scaler here is `&mut Acquisitions`, so that type's `Scaler` runs.
+    Box::pin(run_with(&listener(&client, id), &mut scaler, async {
+        assigned.await;
+    }))
+    .await;
+
+    assert_eq!(scaler.calls, [(vec![canceled, kept], Ok(vec![kept]))]);
 }
 
 /// Fails its first `failures` messages, then records what it sees.

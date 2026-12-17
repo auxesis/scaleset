@@ -303,6 +303,14 @@ the whole loop:
 pub trait Scaler: Send {
     type Error: Into<BoxError>;
     fn scale(&mut self, event: Event<'_>) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    // Optional: how each acquire call ended. The default does nothing.
+    fn acquired(
+        &mut self,
+        message: &ScaleSetMessage,
+        statistics: &ScaleSetStatistics,
+        requested: &[JobRequestId],
+        outcome: Result<&[JobRequestId], &Error>,
+    ) {}
 }
 
 pub enum Event<'a> {
@@ -332,6 +340,13 @@ What it does, and how that differs from Go:
 * **It acquires every available job before calling the scaler.** In Go each
   scaler must remember to; forgetting leaves jobs unassigned. Callers who
   want to choose use `Subscription`.
+* **It says how each acquire call ended.** `Scaler::acquired` gets the
+  message that offered the jobs, the IDs the listener asked for, and the IDs
+  the service returned or the call's error. So a scaler can log a job that
+  was offered and not acquired, and a message whose acquire call failed,
+  which `scale` never gets. It is a method with a default, not a new
+  `Event`, so existing scalers compile unchanged and the retry rules of
+  `scale` stay as they are.
 * **It recovers.** A failed step (poll, acquire, scale, acknowledge) backs off
   exponentially and is retried; the message is delivered again because it was
   not acknowledged, and a failed `Initial` event is replayed. It gives up
@@ -365,7 +380,10 @@ What it does, and how that differs from Go:
 `tracing` replaces the injected `slog.Logger`: every HTTP request runs in a
 `scaleset.request` span (method and path, never the query), retries log at
 `debug`, token refreshes and session changes at `info`, listener failures at
-`warn`. Applications choose a subscriber; the library never installs one.
+`warn`. A listener failure is recorded as an error value, not as text. The
+listener's own error says only which part kept failing, and its source says
+which request failed and how, so a subscriber can log both. Applications
+choose a subscriber; the library never installs one.
 
 ### User agent
 

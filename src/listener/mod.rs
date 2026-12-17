@@ -81,7 +81,7 @@ pub use tracker::{JobStatus, JobTracker};
 use crate::client::Client;
 use crate::error::BoxError;
 use crate::session::MessageSession;
-use crate::types::{ScaleSetId, ScaleSetMessage, ScaleSetStatistics};
+use crate::types::{JobRequestId, ScaleSetId, ScaleSetMessage, ScaleSetStatistics};
 
 /// Consecutive failures a [`Listener`] tolerates by default.
 pub const DEFAULT_MAX_FAILURES: u32 = 10;
@@ -150,6 +150,27 @@ pub trait Scaler: Send {
 
     /// Handles one event.
     fn scale(&mut self, event: Event<'_>) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Says how an [`acquire_jobs`](MessageSession::acquire_jobs) call
+    /// ended, for logs and metrics. The default does nothing.
+    ///
+    /// A [`Listener`] calls it after each call, before `scale` gets the
+    /// message. `message` offered the jobs, and `statistics` are the ones
+    /// `scale` gets with it. `requested` has the IDs of the message's
+    /// available jobs. `Ok` has the IDs the service returned. A job in
+    /// `requested` and not in them was not acquired, for example because it
+    /// was canceled first. `Err` has the error of a call that failed. The
+    /// listener then recovers as it does for any failed step, and `scale`
+    /// does not get this delivery of the message.
+    fn acquired(
+        &mut self,
+        message: &ScaleSetMessage,
+        statistics: &ScaleSetStatistics,
+        requested: &[JobRequestId],
+        outcome: Result<&[JobRequestId], &crate::Error>,
+    ) {
+        let _ = (message, statistics, requested, outcome);
+    }
 }
 
 /// Lets generic code pass a scaler it only borrows.
@@ -158,6 +179,16 @@ impl<S: Scaler> Scaler for &mut S {
 
     fn scale(&mut self, event: Event<'_>) -> impl Future<Output = Result<(), Self::Error>> + Send {
         (**self).scale(event)
+    }
+
+    fn acquired(
+        &mut self,
+        message: &ScaleSetMessage,
+        statistics: &ScaleSetStatistics,
+        requested: &[JobRequestId],
+        outcome: Result<&[JobRequestId], &crate::Error>,
+    ) {
+        (**self).acquired(message, statistics, requested, outcome);
     }
 }
 
@@ -424,6 +455,7 @@ impl Listener {
                         () = shutdown.as_mut() => return Exit::Shutdown,
                         result = session.acquire_jobs(&jobs) => result,
                     };
+                    scaler.acquired(message, event.statistics(), &jobs, acquired.as_deref());
                     match acquired {
                         Ok(_) => {}
                         Err(e) if e.is_not_found() => return Exit::SessionLost(e),
@@ -496,11 +528,21 @@ impl Listener {
     ) -> Option<Exit> {
         *failures += 1;
         if *failures > self.max_failures {
-            tracing::error!(error = %error, failures = *failures, "listener giving up");
+            tracing::error!(
+                error = as_error(&error),
+                failures = *failures,
+                "listener giving up"
+            );
             return Some(Exit::GaveUp(error));
         }
         let wait = self.backoff_for(*failures);
-        tracing::warn!(error = %error, failures = *failures, max_failures = self.max_failures, ?wait, "listener step failed, retrying");
+        tracing::warn!(
+            error = as_error(&error),
+            failures = *failures,
+            max_failures = self.max_failures,
+            ?wait,
+            "listener step failed, retrying"
+        );
         self.sleep(wait, shutdown).await.then_some(Exit::Shutdown)
     }
 
@@ -534,6 +576,12 @@ async fn close(session: &MessageSession) {
         Ok(Err(e)) => tracing::warn!(error = %e, "failed to close the message session"),
         Err(_) => tracing::warn!("timed out closing the message session"),
     }
+}
+
+/// An error as `tracing` records errors, not as text, so a subscriber can
+/// also log its sources. They say which request failed, and how.
+fn as_error(error: &Error) -> &(dyn std::error::Error + 'static) {
+    error
 }
 
 fn default_owner() -> String {
